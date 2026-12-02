@@ -169,11 +169,21 @@ async def shop(message: Message):
 @dp.callback_query(F.data == "clear")
 async def clear_chat(callback: CallbackQuery):
     uid = callback.from_user.id
+    chat_id = callback.message.chat.id
     ids = chat_msgs.pop(uid, [])
     ids.append(callback.message.message_id)
     last_click_msg.pop(uid, None)
-    await wipe(callback.bot, callback.message.chat.id, ids)
+
     await callback.answer()
+    await wipe(callback.bot, chat_id, ids)
+
+    # отправляем новое сообщение с клавиатурой, чтобы кнопки снова работали
+    sent = await callback.bot.send_message(
+        chat_id,
+        "Чат очищен. Баланс на месте.",
+        reply_markup=keyboard,
+    )
+    track(uid, sent.message_id)
     # баланс и покупки в базе не трогаем
 
 
