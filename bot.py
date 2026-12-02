@@ -24,11 +24,14 @@ conn.execute(
     "user_id BIGINT PRIMARY KEY, units BIGINT DEFAULT 0, "
     "power BIGINT DEFAULT 1, bought INT DEFAULT 0)"
 )
+conn.execute(
+    "CREATE TABLE IF NOT EXISTS chat_messages ("
+    "user_id BIGINT NOT NULL, message_id BIGINT NOT NULL, "
+    "PRIMARY KEY (user_id, message_id))"
+)
 
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
-# id сообщений в чате с пользователем, которые нужно удалить при очистке
-chat_msgs: dict[int, list[int]] = {}
 
 
 class PingHandler(BaseHTTPRequestHandler):
@@ -47,7 +50,19 @@ def run_web_server():
 
 
 def track(uid: int, *ids: int) -> None:
-    chat_msgs.setdefault(uid, []).extend(ids)
+    for mid in ids:
+        conn.execute(
+            "INSERT INTO chat_messages(user_id, message_id) VALUES(%s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (uid, mid),
+        )
+
+
+def pop_tracked(uid: int) -> list[int]:
+    rows = conn.execute(
+        "DELETE FROM chat_messages WHERE user_id=%s RETURNING message_id", (uid,)
+    ).fetchall()
+    return [r[0] for r in rows]
 
 
 def get_player(uid: int) -> tuple[int, int, int]:
@@ -170,14 +185,13 @@ async def shop(message: Message):
 async def clear_chat(callback: CallbackQuery):
     uid = callback.from_user.id
     chat_id = callback.message.chat.id
-    ids = chat_msgs.pop(uid, [])
+    ids = pop_tracked(uid)
     ids.append(callback.message.message_id)
     last_click_msg.pop(uid, None)
 
     await callback.answer()
     await wipe(callback.bot, chat_id, ids)
 
-    # отправляем новое сообщение с клавиатурой, чтобы кнопки снова работали
     sent = await callback.bot.send_message(
         chat_id,
         "Чат очищен. Баланс на месте.",
