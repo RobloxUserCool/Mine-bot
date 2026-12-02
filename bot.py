@@ -27,6 +27,8 @@ conn.execute(
 
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
+# id сообщений в чате с пользователем, которые нужно удалить при очистке
+chat_msgs: dict[int, list[int]] = {}
 
 
 class PingHandler(BaseHTTPRequestHandler):
@@ -42,6 +44,10 @@ class PingHandler(BaseHTTPRequestHandler):
 
 def run_web_server():
     HTTPServer(("0.0.0.0", PORT), PingHandler).serve_forever()
+
+
+def track(uid: int, *ids: int) -> None:
+    chat_msgs.setdefault(uid, []).extend(ids)
 
 
 def get_player(uid: int) -> tuple[int, int, int]:
@@ -90,13 +96,36 @@ def shop_markup() -> InlineKeyboardMarkup:
     ]])
 
 
+def clear_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Очистить всё", callback_data="clear", style="danger")
+    ]])
+
+
+async def wipe(bot, chat_id: int, ids: list[int]) -> None:
+    ids = sorted(set(ids))
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        try:
+            await bot.delete_messages(chat_id, chunk)
+        except Exception:
+            # если пакетное удаление не прошло, удаляем по одному
+            for mid in chunk:
+                try:
+                    await bot.delete_message(chat_id, mid)
+                except Exception:
+                    pass
+
+
 @dp.message(CommandStart())
 async def start(message: Message):
-    await message.answer(
+    uid = message.from_user.id
+    sent = await message.answer(
         "Добро пожаловать в майнер! Жми «⛏ Клик», чтобы добывать BTC.\n"
         "«🏦 Банк» покажет твой баланс, «🛒 Магазин» — улучшения.",
         reply_markup=keyboard,
     )
+    track(uid, message.message_id, sent.message_id)
 
 
 @dp.message(F.text == "⛏ Клик")
@@ -115,18 +144,37 @@ async def click(message: Message):
 
     sent = await message.answer(f"+ {fmt(power)} BTC прибавлен")
     last_click_msg[uid] = sent.message_id
+    track(uid, message.message_id, sent.message_id)
 
 
 @dp.message(F.text == "🏦 Банк")
 async def bank(message: Message):
-    units, _, _ = get_player(message.from_user.id)
-    await message.answer(f"🏦 Твой банк: {fmt(units)} BTC")
+    uid = message.from_user.id
+    units, _, _ = get_player(uid)
+    sent = await message.answer(
+        f"🏦 Твой банк: {fmt(units)} BTC",
+        reply_markup=clear_markup(),
+    )
+    track(uid, message.message_id, sent.message_id)
 
 
 @dp.message(F.text == "🛒 Магазин")
 async def shop(message: Message):
-    _, _, bought = get_player(message.from_user.id)
-    await message.answer(shop_text(bought), reply_markup=shop_markup())
+    uid = message.from_user.id
+    _, _, bought = get_player(uid)
+    sent = await message.answer(shop_text(bought), reply_markup=shop_markup())
+    track(uid, message.message_id, sent.message_id)
+
+
+@dp.callback_query(F.data == "clear")
+async def clear_chat(callback: CallbackQuery):
+    uid = callback.from_user.id
+    ids = chat_msgs.pop(uid, [])
+    ids.append(callback.message.message_id)
+    last_click_msg.pop(uid, None)
+    await wipe(callback.bot, callback.message.chat.id, ids)
+    await callback.answer()
+    # баланс и покупки в базе не трогаем
 
 
 @dp.callback_query(F.data == "buy")
