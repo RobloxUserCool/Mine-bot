@@ -1,10 +1,11 @@
 import os
+import time
 import asyncio
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import psycopg
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
@@ -13,12 +14,17 @@ from aiogram.types import (
 TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 PORT = int(os.getenv("PORT", "10000"))
-BASE_PRICE = 100  # 100 единиц = 0.000100 BTC
 
-# Множители: уровень 0 = x1, после покупки 1-го улучшения x2 и т.д.
+BASE_PRICE = 100  # 100 единиц = 0.000100 BTC
 MULTS = [1, 2, 3, 4]
-# Цены следующих множителей в единицах: x2 = 0.001000, x3 = 0.005000, x4 = 0.020000
 MULT_PRICES = [1_000, 5_000, 20_000]
+
+FARM_BASE_PRICE = 500        # 0.000500 BTC за первую ферму, дальше цена x2
+FARM_RATE = 10               # единиц в минуту с одной фермы (0.000010 BTC)
+MAX_OFFLINE_SEC = 24 * 3600  # ферма копит максимум 24 часа без захода
+
+BONUS_AMOUNT = 1_000         # 0.001 BTC
+BONUS_COOLDOWN = 24 * 3600   # раз в 24 часа
 
 if not DATABASE_URL:
     raise RuntimeError("Не задана переменная окружения DATABASE_URL")
@@ -29,8 +35,14 @@ conn.execute(
     "user_id BIGINT PRIMARY KEY, units BIGINT DEFAULT 0, "
     "power BIGINT DEFAULT 1, bought INT DEFAULT 0)"
 )
-# добавляем колонку для множителя в уже существующую таблицу
-conn.execute("ALTER TABLE players ADD COLUMN IF NOT EXISTS mult_level INT DEFAULT 0")
+for sql in [
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS mult_level INT DEFAULT 0",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS farms INT DEFAULT 0",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS last_tick BIGINT DEFAULT 0",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS last_bonus BIGINT DEFAULT 0",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS name TEXT DEFAULT ''",
+]:
+    conn.execute(sql)
 conn.execute(
     "CREATE TABLE IF NOT EXISTS chat_messages ("
     "user_id BIGINT NOT NULL, message_id BIGINT NOT NULL, "
@@ -39,6 +51,8 @@ conn.execute(
 
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
+
+PLAYER_FIELDS = ["units", "power", "bought", "mult_level", "farms", "last_tick", "last_bonus"]
 
 
 class PingHandler(BaseHTTPRequestHandler):
@@ -54,6 +68,52 @@ class PingHandler(BaseHTTPRequestHandler):
 
 def run_web_server():
     HTTPServer(("0.0.0.0", PORT), PingHandler).serve_forever()
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def save(uid: int, name: str, p: dict) -> None:
+    conn.execute(
+        "INSERT INTO players(user_id, units, power, bought, mult_level, farms, "
+        "last_tick, last_bonus, name) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+        "ON CONFLICT (user_id) DO UPDATE SET units=EXCLUDED.units, power=EXCLUDED.power, "
+        "bought=EXCLUDED.bought, mult_level=EXCLUDED.mult_level, farms=EXCLUDED.farms, "
+        "last_tick=EXCLUDED.last_tick, last_bonus=EXCLUDED.last_bonus, name=EXCLUDED.name",
+        (uid, p["units"], p["power"], p["bought"], p["mult_level"], p["farms"],
+         p["last_tick"], p["last_bonus"], name),
+    )
+
+
+def load(uid: int, name: str) -> dict:
+    """Загружает игрока и начисляет доход ферм за время отсутствия."""
+    row = conn.execute(
+        "SELECT units, power, bought, mult_level, farms, last_tick, last_bonus "
+        "FROM players WHERE user_id=%s", (uid,)
+    ).fetchone()
+    t = now()
+    if row is None:
+        p = {"units": 0, "power": 1, "bought": 0, "mult_level": 0,
+             "farms": 0, "last_tick": t, "last_bonus": 0}
+    else:
+        p = dict(zip(PLAYER_FIELDS, row))
+
+    if p["farms"] > 0:
+        elapsed = max(0, t - p["last_tick"])
+        if elapsed > MAX_OFFLINE_SEC:
+            minutes = MAX_OFFLINE_SEC // 60
+            p["last_tick"] = t
+        else:
+            minutes = elapsed // 60
+            p["last_tick"] += minutes * 60
+        p["units"] += minutes * p["farms"] * FARM_RATE
+    else:
+        # без ферм время не копим, чтобы покупка не начислила старый доход
+        p["last_tick"] = t
+
+    save(uid, name, p)
+    return p
 
 
 def track(uid: int, *ids: int) -> None:
@@ -72,26 +132,12 @@ def pop_tracked(uid: int) -> list[int]:
     return [r[0] for r in rows]
 
 
-def get_player(uid: int) -> tuple[int, int, int, int]:
-    """Возвращает (units, power, bought, mult_level)."""
-    row = conn.execute(
-        "SELECT units, power, bought, mult_level FROM players WHERE user_id=%s", (uid,)
-    ).fetchone()
-    return row if row else (0, 1, 0, 0)
-
-
-def save_player(uid: int, units: int, power: int, bought: int, mult_level: int) -> None:
-    conn.execute(
-        "INSERT INTO players(user_id, units, power, bought, mult_level) "
-        "VALUES(%s, %s, %s, %s, %s) "
-        "ON CONFLICT (user_id) DO UPDATE SET units=EXCLUDED.units, "
-        "power=EXCLUDED.power, bought=EXCLUDED.bought, mult_level=EXCLUDED.mult_level",
-        (uid, units, power, bought, mult_level),
-    )
-
-
 def upgrade_price(bought: int) -> int:
     return BASE_PRICE * (2 ** bought)
+
+
+def farm_price(farms: int) -> int:
+    return FARM_BASE_PRICE * (2 ** farms)
 
 
 def fmt(units: int) -> str:
@@ -99,35 +145,41 @@ def fmt(units: int) -> str:
 
 
 keyboard = ReplyKeyboardMarkup(
-    keyboard=[[
-        KeyboardButton(text="⛏ Клик"),
-        KeyboardButton(text="🏦 Банк"),
-        KeyboardButton(text="🛒 Магазин"),
-    ]],
+    keyboard=[
+        [KeyboardButton(text="⛏ Клик"), KeyboardButton(text="🏦 Банк"),
+         KeyboardButton(text="🛒 Магазин")],
+        [KeyboardButton(text="🎁 Бонус"), KeyboardButton(text="🏆 Топ")],
+    ],
     resize_keyboard=True,
 )
 
 dp = Dispatcher()
 
 
-def shop_view(power: int, bought: int, lvl: int) -> tuple[str, InlineKeyboardMarkup]:
-    text = f"🛒 Магазин\nСила клика: {power}\nМножитель: x{MULTS[lvl]}"
-    rows = [[
-        InlineKeyboardButton(
-            text=f"+ 1 сила клика - {fmt(upgrade_price(bought))} BTC",
-            callback_data="buy_power",
-        )
-    ]]
+def shop_view(p: dict) -> tuple[str, InlineKeyboardMarkup]:
+    lvl = p["mult_level"]
+    text = (
+        "🛒 Магазин\n"
+        f"Сила клика: {p['power']}\n"
+        f"Множитель: x{MULTS[lvl]}\n"
+        f"Фермы: {p['farms']} (+{fmt(p['farms'] * FARM_RATE)} BTC/мин)"
+    )
+    rows = [[InlineKeyboardButton(
+        text=f"+ 1 сила клика - {fmt(upgrade_price(p['bought']))} BTC",
+        callback_data="buy_power",
+    )]]
     if lvl < len(MULT_PRICES):
-        rows.append([
-            InlineKeyboardButton(
-                text=f"Х{MULTS[lvl + 1]} | BTC - {fmt(MULT_PRICES[lvl])}",
-                callback_data="buy_mult",
-            )
-        ])
-    rows.append([
-        InlineKeyboardButton(text="Очистить всё", callback_data="clear", style="danger")
-    ])
+        rows.append([InlineKeyboardButton(
+            text=f"Х{MULTS[lvl + 1]} | BTC - {fmt(MULT_PRICES[lvl])}",
+            callback_data="buy_mult",
+        )])
+    rows.append([InlineKeyboardButton(
+        text=f"🏭 Ферма - {fmt(farm_price(p['farms']))} BTC",
+        callback_data="buy_farm",
+    )])
+    rows.append([InlineKeyboardButton(
+        text="Очистить всё", callback_data="clear", style="danger"
+    )])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -138,7 +190,6 @@ async def wipe(bot, chat_id: int, ids: list[int]) -> None:
         try:
             await bot.delete_messages(chat_id, chunk)
         except Exception:
-            # если пакетное удаление не прошло, удаляем по одному
             for mid in chunk:
                 try:
                     await bot.delete_message(chat_id, mid)
@@ -149,9 +200,11 @@ async def wipe(bot, chat_id: int, ids: list[int]) -> None:
 @dp.message(CommandStart())
 async def start(message: Message):
     uid = message.from_user.id
+    load(uid, message.from_user.first_name or "Игрок")
     sent = await message.answer(
         "Добро пожаловать в майнер! Жми «⛏ Клик», чтобы добывать BTC.\n"
-        "«🏦 Банк» покажет твой баланс, «🛒 Магазин» — улучшения.",
+        "«🏦 Банк» покажет баланс, «🛒 Магазин» — улучшения,\n"
+        "«🎁 Бонус» — раз в сутки, «🏆 Топ» — лучшие игроки.",
         reply_markup=keyboard,
     )
     track(uid, message.message_id, sent.message_id)
@@ -160,10 +213,10 @@ async def start(message: Message):
 @dp.message(F.text == "⛏ Клик")
 async def click(message: Message):
     uid = message.from_user.id
-    units, power, bought, lvl = get_player(uid)
-    gain = power * MULTS[lvl]
-    units += gain
-    save_player(uid, units, power, bought, lvl)
+    p = load(uid, message.from_user.first_name or "Игрок")
+    gain = p["power"] * MULTS[p["mult_level"]]
+    p["units"] += gain
+    save(uid, message.from_user.first_name or "Игрок", p)
 
     old_id = last_click_msg.get(uid)
     if old_id:
@@ -180,61 +233,124 @@ async def click(message: Message):
 @dp.message(F.text == "🏦 Банк")
 async def bank(message: Message):
     uid = message.from_user.id
-    units, _, _, _ = get_player(uid)
-    sent = await message.answer(f"🏦 Твой банк: {fmt(units)} BTC")
+    p = load(uid, message.from_user.first_name or "Игрок")
+    text = f"🏦 Твой банк: {fmt(p['units'])} BTC"
+    if p["farms"]:
+        text += f"\n🏭 Ферм: {p['farms']} (+{fmt(p['farms'] * FARM_RATE)} BTC/мин)"
+    sent = await message.answer(text)
     track(uid, message.message_id, sent.message_id)
 
 
 @dp.message(F.text == "🛒 Магазин")
 async def shop(message: Message):
     uid = message.from_user.id
-    _, power, bought, lvl = get_player(uid)
-    text, markup = shop_view(power, bought, lvl)
+    p = load(uid, message.from_user.first_name or "Игрок")
+    text, markup = shop_view(p)
     sent = await message.answer(text, reply_markup=markup)
+    track(uid, message.message_id, sent.message_id)
+
+
+@dp.message(Command("bonus"))
+@dp.message(F.text == "🎁 Бонус")
+async def bonus(message: Message):
+    uid = message.from_user.id
+    name = message.from_user.first_name or "Игрок"
+    p = load(uid, name)
+    t = now()
+    left = BONUS_COOLDOWN - (t - p["last_bonus"])
+    if p["last_bonus"] == 0 or left <= 0:
+        p["units"] += BONUS_AMOUNT
+        p["last_bonus"] = t
+        save(uid, name, p)
+        sent = await message.answer(f"🎁 Бонус получен: +{fmt(BONUS_AMOUNT)} BTC")
+    else:
+        h, m = left // 3600, (left % 3600) // 60
+        sent = await message.answer(f"🎁 Бонус будет доступен через {h} ч {m} мин")
+    track(uid, message.message_id, sent.message_id)
+
+
+@dp.message(Command("top"))
+@dp.message(F.text == "🏆 Топ")
+async def top(message: Message):
+    uid = message.from_user.id
+    load(uid, message.from_user.first_name or "Игрок")
+    rows = conn.execute(
+        "SELECT name, units FROM players ORDER BY units DESC LIMIT 10"
+    ).fetchall()
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆 Топ игроков по балансу:"]
+    for i, (name, units) in enumerate(rows):
+        place = medals[i] if i < 3 else f"{i + 1}."
+        lines.append(f"{place} {name or 'Игрок'} — {fmt(units)} BTC")
+    if not rows:
+        lines.append("Пока никто не играет")
+    sent = await message.answer("\n".join(lines))
     track(uid, message.message_id, sent.message_id)
 
 
 @dp.callback_query(F.data == "buy_power")
 async def buy_power(callback: CallbackQuery):
     uid = callback.from_user.id
-    units, power, bought, lvl = get_player(uid)
-    price = upgrade_price(bought)
+    name = callback.from_user.first_name or "Игрок"
+    p = load(uid, name)
+    price = upgrade_price(p["bought"])
 
-    if units < price:
+    if p["units"] < price:
         await callback.answer("Недостаточно BTC", show_alert=True)
         return
 
-    units -= price
-    power += 1
-    bought += 1
-    save_player(uid, units, power, bought, lvl)
+    p["units"] -= price
+    p["power"] += 1
+    p["bought"] += 1
+    save(uid, name, p)
 
-    text, markup = shop_view(power, bought, lvl)
+    text, markup = shop_view(p)
     await callback.message.edit_text(text, reply_markup=markup)
-    await callback.answer(f"Куплено! Сила клика: {power}")
+    await callback.answer(f"Куплено! Сила клика: {p['power']}")
 
 
 @dp.callback_query(F.data == "buy_mult")
 async def buy_mult(callback: CallbackQuery):
     uid = callback.from_user.id
-    units, power, bought, lvl = get_player(uid)
+    name = callback.from_user.first_name or "Игрок"
+    p = load(uid, name)
 
-    if lvl >= len(MULT_PRICES):
+    if p["mult_level"] >= len(MULT_PRICES):
         await callback.answer("Максимальный множитель уже куплен", show_alert=True)
         return
 
-    price = MULT_PRICES[lvl]
-    if units < price:
+    price = MULT_PRICES[p["mult_level"]]
+    if p["units"] < price:
         await callback.answer("Недостаточно BTC", show_alert=True)
         return
 
-    units -= price
-    lvl += 1
-    save_player(uid, units, power, bought, lvl)
+    p["units"] -= price
+    p["mult_level"] += 1
+    save(uid, name, p)
 
-    text, markup = shop_view(power, bought, lvl)
+    text, markup = shop_view(p)
     await callback.message.edit_text(text, reply_markup=markup)
-    await callback.answer(f"Куплен множитель x{MULTS[lvl]}")
+    await callback.answer(f"Куплен множитель x{MULTS[p['mult_level']]}")
+
+
+@dp.callback_query(F.data == "buy_farm")
+async def buy_farm(callback: CallbackQuery):
+    uid = callback.from_user.id
+    name = callback.from_user.first_name or "Игрок"
+    p = load(uid, name)
+    price = farm_price(p["farms"])
+
+    if p["units"] < price:
+        await callback.answer("Недостаточно BTC", show_alert=True)
+        return
+
+    p["units"] -= price
+    p["farms"] += 1
+    save(uid, name, p)
+
+    text, markup = shop_view(p)
+    await callback.message.edit_text(text, reply_markup=markup)
+    await callback.answer(f"Ферма куплена! Всего ферм: {p['farms']}")
 
 
 @dp.callback_query(F.data == "clear")
@@ -254,7 +370,6 @@ async def clear_chat(callback: CallbackQuery):
         reply_markup=keyboard,
     )
     track(uid, sent.message_id)
-    # баланс, покупки и множитель в базе не трогаем
 
 
 async def main():
