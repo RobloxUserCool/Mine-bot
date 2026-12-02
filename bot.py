@@ -1,16 +1,34 @@
 import os
 import sqlite3
 import asyncio
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 
 TOKEN = os.getenv("BOT_TOKEN")
-UNIT = 1  # 1 единица = 0.000001 BTC, храним целыми числами, чтобы не было ошибок float
+PORT = int(os.getenv("PORT", "10000"))
+UNIT = 1  # 1 единица = 0.000001 BTC
 
 db = sqlite3.connect("miner.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, units INTEGER DEFAULT 0)")
 db.commit()
+
+
+class PingHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("Bot is running".encode("utf-8"))
+
+    def log_message(self, *args):
+        pass
+
+
+def run_web_server():
+    HTTPServer(("0.0.0.0", PORT), PingHandler).serve_forever()
 
 
 def add_units(uid: int, n: int) -> None:
@@ -28,7 +46,6 @@ def get_units(uid: int) -> int:
 
 
 def fmt(units: int) -> str:
-    # 1 000 000 единиц = 1 BTC, выводим точно, без float
     return f"{units // 1_000_000}.{units % 1_000_000:06d}"
 
 
@@ -64,6 +81,7 @@ async def bank(message: Message):
 async def main():
     if not TOKEN:
         raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+    threading.Thread(target=run_web_server, daemon=True).start()
     bot = Bot(token=TOKEN)
     await dp.start_polling(bot)
 
