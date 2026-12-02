@@ -1,8 +1,8 @@
 import os
-import sqlite3
 import asyncio
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
+import psycopg
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import (
@@ -11,16 +11,19 @@ from aiogram.types import (
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
+DATABASE_URL = os.getenv("DATABASE_URL")
 PORT = int(os.getenv("PORT", "10000"))
 BASE_PRICE = 100  # 100 единиц = 0.000100 BTC
 
-db = sqlite3.connect("miner.db", check_same_thread=False)
-db.execute(
+if not DATABASE_URL:
+    raise RuntimeError("Не задана переменная окружения DATABASE_URL")
+
+conn = psycopg.connect(DATABASE_URL, autocommit=True)
+conn.execute(
     "CREATE TABLE IF NOT EXISTS players ("
-    "user_id INTEGER PRIMARY KEY, units INTEGER DEFAULT 0, "
-    "power INTEGER DEFAULT 1, bought INTEGER DEFAULT 0)"
+    "user_id BIGINT PRIMARY KEY, units BIGINT DEFAULT 0, "
+    "power BIGINT DEFAULT 1, bought INT DEFAULT 0)"
 )
-db.commit()
 
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
@@ -42,20 +45,19 @@ def run_web_server():
 
 
 def get_player(uid: int) -> tuple[int, int, int]:
-    row = db.execute(
-        "SELECT units, power, bought FROM players WHERE user_id=?", (uid,)
+    row = conn.execute(
+        "SELECT units, power, bought FROM players WHERE user_id=%s", (uid,)
     ).fetchone()
     return row if row else (0, 1, 0)
 
 
 def save_player(uid: int, units: int, power: int, bought: int) -> None:
-    db.execute(
-        "INSERT INTO players(user_id, units, power, bought) VALUES(?, ?, ?, ?) "
-        "ON CONFLICT(user_id) DO UPDATE SET units=excluded.units, "
-        "power=excluded.power, bought=excluded.bought",
+    conn.execute(
+        "INSERT INTO players(user_id, units, power, bought) VALUES(%s, %s, %s, %s) "
+        "ON CONFLICT (user_id) DO UPDATE SET units=EXCLUDED.units, "
+        "power=EXCLUDED.power, bought=EXCLUDED.bought",
         (uid, units, power, bought),
     )
-    db.commit()
 
 
 def upgrade_price(bought: int) -> int:
@@ -104,7 +106,6 @@ async def click(message: Message):
     units += power
     save_player(uid, units, power, bought)
 
-    # удаляем предыдущее сообщение о клике, чтобы не засорять чат
     old_id = last_click_msg.get(uid)
     if old_id:
         try:
@@ -148,8 +149,6 @@ async def buy(callback: CallbackQuery):
 
 
 async def main():
-    if not TOKEN:
-        raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
     threading.Thread(target=run_web_server, daemon=True).start()
     bot = Bot(token=TOKEN)
     await dp.start_polling(bot)
