@@ -1,6 +1,7 @@
 import os
 import time
 import asyncio
+import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import psycopg
@@ -10,6 +11,9 @@ from aiogram.types import (
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bot")
 
 TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -29,12 +33,52 @@ BONUS_COOLDOWN = 24 * 3600   # раз в 24 часа
 if not DATABASE_URL:
     raise RuntimeError("Не задана переменная окружения DATABASE_URL")
 
-conn = psycopg.connect(DATABASE_URL, autocommit=True)
-conn.execute(
-    "CREATE TABLE IF NOT EXISTS players ("
-    "user_id BIGINT PRIMARY KEY, units BIGINT DEFAULT 0, "
-    "power BIGINT DEFAULT 1, bought INT DEFAULT 0)"
-)
+# ---------- База данных с автопереподключением ----------
+
+_conn = None
+
+
+def _connect():
+    return psycopg.connect(
+        DATABASE_URL,
+        autocommit=True,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=3,
+    )
+
+
+def db(sql, params=None, fetch=None):
+    """Выполняет запрос. При обрыве соединения переподключается и повторяет."""
+    global _conn
+    for attempt in range(6):
+        try:
+            if _conn is None or _conn.closed:
+                _conn = _connect()
+                log.info("Подключение к базе установлено")
+            cur = _conn.execute(sql, params)
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+            return None
+        except (psycopg.OperationalError, psycopg.InterfaceError) as e:
+            log.warning("Ошибка базы (попытка %d): %s", attempt + 1, e)
+            try:
+                if _conn is not None:
+                    _conn.close()
+            except Exception:
+                pass
+            _conn = None
+            time.sleep(min(2 ** attempt, 10))
+    raise RuntimeError("База данных недоступна")
+
+
+db("CREATE TABLE IF NOT EXISTS players ("
+   "user_id BIGINT PRIMARY KEY, units BIGINT DEFAULT 0, "
+   "power BIGINT DEFAULT 1, bought INT DEFAULT 0)")
 for sql in [
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS mult_level INT DEFAULT 0",
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS farms INT DEFAULT 0",
@@ -42,12 +86,10 @@ for sql in [
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS last_bonus BIGINT DEFAULT 0",
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS name TEXT DEFAULT ''",
 ]:
-    conn.execute(sql)
-conn.execute(
-    "CREATE TABLE IF NOT EXISTS chat_messages ("
-    "user_id BIGINT NOT NULL, message_id BIGINT NOT NULL, "
-    "PRIMARY KEY (user_id, message_id))"
-)
+    db(sql)
+db("CREATE TABLE IF NOT EXISTS chat_messages ("
+   "user_id BIGINT NOT NULL, message_id BIGINT NOT NULL, "
+   "PRIMARY KEY (user_id, message_id))")
 
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
@@ -75,7 +117,7 @@ def now() -> int:
 
 
 def save(uid: int, name: str, p: dict) -> None:
-    conn.execute(
+    db(
         "INSERT INTO players(user_id, units, power, bought, mult_level, farms, "
         "last_tick, last_bonus, name) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) "
         "ON CONFLICT (user_id) DO UPDATE SET units=EXCLUDED.units, power=EXCLUDED.power, "
@@ -88,10 +130,10 @@ def save(uid: int, name: str, p: dict) -> None:
 
 def load(uid: int, name: str) -> dict:
     """Загружает игрока и начисляет доход ферм за время отсутствия."""
-    row = conn.execute(
+    row = db(
         "SELECT units, power, bought, mult_level, farms, last_tick, last_bonus "
-        "FROM players WHERE user_id=%s", (uid,)
-    ).fetchone()
+        "FROM players WHERE user_id=%s", (uid,), fetch="one",
+    )
     t = now()
     if row is None:
         p = {"units": 0, "power": 1, "bought": 0, "mult_level": 0,
@@ -118,7 +160,7 @@ def load(uid: int, name: str) -> dict:
 
 def track(uid: int, *ids: int) -> None:
     for mid in ids:
-        conn.execute(
+        db(
             "INSERT INTO chat_messages(user_id, message_id) VALUES(%s, %s) "
             "ON CONFLICT DO NOTHING",
             (uid, mid),
@@ -126,9 +168,10 @@ def track(uid: int, *ids: int) -> None:
 
 
 def pop_tracked(uid: int) -> list[int]:
-    rows = conn.execute(
-        "DELETE FROM chat_messages WHERE user_id=%s RETURNING message_id", (uid,)
-    ).fetchall()
+    rows = db(
+        "DELETE FROM chat_messages WHERE user_id=%s RETURNING message_id",
+        (uid,), fetch="all",
+    )
     return [r[0] for r in rows]
 
 
@@ -274,9 +317,10 @@ async def bonus(message: Message):
 async def top(message: Message):
     uid = message.from_user.id
     load(uid, message.from_user.first_name or "Игрок")
-    rows = conn.execute(
-        "SELECT name, units FROM players ORDER BY units DESC LIMIT 10"
-    ).fetchall()
+    rows = db(
+        "SELECT name, units FROM players ORDER BY units DESC LIMIT 10",
+        fetch="all",
+    )
     medals = ["🥇", "🥈", "🥉"]
     lines = ["🏆 Топ игроков по балансу:"]
     for i, (name, units) in enumerate(rows):
@@ -375,7 +419,14 @@ async def clear_chat(callback: CallbackQuery):
 async def main():
     threading.Thread(target=run_web_server, daemon=True).start()
     bot = Bot(token=TOKEN)
-    await dp.start_polling(bot)
+    # Если опрос Telegram упал из-за сети или ошибки, он перезапускается сам
+    while True:
+        try:
+            await dp.start_polling(bot)
+            break
+        except Exception:
+            log.exception("Опрос Telegram упал, перезапуск через 5 сек")
+            await asyncio.sleep(5)
 
 
 if __name__ == "__main__":
