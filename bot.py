@@ -35,6 +35,8 @@ MAX_OFFLINE_SEC = 24 * 3600  # ферма копит максимум 24 час�
 BONUS_AMOUNT = 1_000         # 0.001 BTC
 BONUS_COOLDOWN = 24 * 3600   # раз в 24 часа
 
+GROUP_TYPES = ("group", "supergroup")
+
 if not TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 if not DATABASE_URL:
@@ -98,6 +100,9 @@ for sql in [
 db("CREATE TABLE IF NOT EXISTS chat_messages ("
    "user_id BIGINT NOT NULL, message_id BIGINT NOT NULL, "
    "PRIMARY KEY (user_id, message_id))")
+db("CREATE TABLE IF NOT EXISTS muted ("
+   "chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, "
+   "PRIMARY KEY (chat_id, user_id))")
 
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
@@ -293,6 +298,20 @@ def is_verified(uid: int) -> bool:
     return bool(row and row[0])
 
 
+def is_muted(chat_id: int, uid: int) -> bool:
+    row = db("SELECT 1 FROM muted WHERE chat_id=%s AND user_id=%s",
+             (chat_id, uid), fetch="one")
+    return row is not None
+
+
+def set_muted(chat_id: int, uid: int, muted: bool) -> None:
+    if muted:
+        db("INSERT INTO muted(chat_id, user_id) VALUES(%s, %s) ON CONFLICT DO NOTHING",
+           (chat_id, uid))
+    else:
+        db("DELETE FROM muted WHERE chat_id=%s AND user_id=%s", (chat_id, uid))
+
+
 def save(uid: int, name: str, p: dict) -> None:
     db(
         "INSERT INTO players(user_id, units, power, bought, mult_level, farms, "
@@ -381,6 +400,73 @@ VERIFY_TEXT = (
 )
 
 
+# ---------- Модерация в группах ----------
+
+async def muted_sender(message: Message) -> bool:
+    """Срабатывает только на сообщения замученных пользователей в группе."""
+    if message.chat.type not in GROUP_TYPES or message.from_user is None:
+        return False
+    return is_muted(message.chat.id, message.from_user.id)
+
+
+# Регистрируется первым, чтобы сообщения замученных удалялись до остальных обработчиков
+@dp.message(muted_sender)
+async def delete_muted_message(message: Message):
+    try:
+        await message.delete()
+    except Exception:
+        log.warning("Не удалось удалить сообщение замученного: нет прав администратора?")
+
+
+async def is_group_owner(message: Message) -> bool:
+    """Владелец группы — участник со статусом creator, по данным Telegram."""
+    if message.from_user is None:
+        return False
+    try:
+        member = await message.bot.get_chat_member(message.chat.id, message.from_user.id)
+    except Exception:
+        return False
+    return member.status == "creator"
+
+
+@dp.message(Command("mute"), F.chat.type.in_(GROUP_TYPES))
+async def mute_user(message: Message):
+    if not await is_group_owner(message):
+        return
+    target_msg = message.reply_to_message
+    if target_msg is None or target_msg.from_user is None:
+        await message.reply("Ответьте командой /mute на сообщение пользователя")
+        return
+    target = target_msg.from_user
+    if target.is_bot:
+        await message.reply("Ботов мутить нельзя")
+        return
+    try:
+        target_member = await message.bot.get_chat_member(message.chat.id, target.id)
+        if target_member.status == "creator":
+            await message.reply("Владельца группы замутить нельзя")
+            return
+    except Exception:
+        pass
+    set_muted(message.chat.id, target.id, True)
+    await message.reply(f"🔇 {target.first_name} замучен, его сообщения будут удаляться")
+
+
+@dp.message(Command("unmute"), F.chat.type.in_(GROUP_TYPES))
+async def unmute_user(message: Message):
+    if not await is_group_owner(message):
+        return
+    target_msg = message.reply_to_message
+    if target_msg is None or target_msg.from_user is None:
+        await message.reply("Ответьте командой /unmute на сообщение пользователя")
+        return
+    target = target_msg.from_user
+    set_muted(message.chat.id, target.id, False)
+    await message.reply(f"🔈 {target.first_name} размучен")
+
+
+# ---------- Игра и проверка ----------
+
 def verify_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
         text="🟢 Пройти проверку",
@@ -445,7 +531,7 @@ async def wipe(bot, chat_id: int, ids: list[int]) -> None:
                     pass
 
 
-@dp.message(CommandStart())
+@dp.message(CommandStart(), F.chat.type == "private")
 async def start(message: Message):
     if not await gate_msg(message):
         return
@@ -460,7 +546,7 @@ async def start(message: Message):
     track(uid, message.message_id, sent.message_id)
 
 
-@dp.message(F.text == "⛏ Клик")
+@dp.message(F.text == "⛏ Клик", F.chat.type == "private")
 async def click(message: Message):
     if not await gate_msg(message):
         return
@@ -482,7 +568,7 @@ async def click(message: Message):
     track(uid, message.message_id, sent.message_id)
 
 
-@dp.message(F.text == "🏦 Банк")
+@dp.message(F.text == "🏦 Банк", F.chat.type == "private")
 async def bank(message: Message):
     if not await gate_msg(message):
         return
@@ -495,7 +581,7 @@ async def bank(message: Message):
     track(uid, message.message_id, sent.message_id)
 
 
-@dp.message(F.text == "🛒 Магазин")
+@dp.message(F.text == "🛒 Магазин", F.chat.type == "private")
 async def shop(message: Message):
     if not await gate_msg(message):
         return
@@ -506,8 +592,8 @@ async def shop(message: Message):
     track(uid, message.message_id, sent.message_id)
 
 
-@dp.message(Command("bonus"))
-@dp.message(F.text == "🎁 Бонус")
+@dp.message(Command("bonus"), F.chat.type == "private")
+@dp.message(F.text == "🎁 Бонус", F.chat.type == "private")
 async def bonus(message: Message):
     if not await gate_msg(message):
         return
@@ -527,8 +613,8 @@ async def bonus(message: Message):
     track(uid, message.message_id, sent.message_id)
 
 
-@dp.message(Command("top"))
-@dp.message(F.text == "🏆 Топ")
+@dp.message(Command("top"), F.chat.type == "private")
+@dp.message(F.text == "🏆 Топ", F.chat.type == "private")
 async def top(message: Message):
     if not await gate_msg(message):
         return
