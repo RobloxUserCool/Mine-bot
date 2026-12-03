@@ -1,15 +1,19 @@
 import os
+import json
+import hmac
 import time
+import hashlib
 import asyncio
 import logging
 import threading
+from urllib.parse import parse_qsl
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import psycopg
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
-    InlineKeyboardMarkup, InlineKeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -18,6 +22,7 @@ log = logging.getLogger("bot")
 TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 PORT = int(os.getenv("PORT", "10000"))
+APP_URL = os.getenv("APP_URL", "https://mine-bot-pl86.onrender.com/app")
 
 BASE_PRICE = 100  # 100 единиц = 0.000100 BTC
 MULTS = [1, 2, 3, 4]
@@ -30,6 +35,8 @@ MAX_OFFLINE_SEC = 24 * 3600  # ферма копит максимум 24 час�
 BONUS_AMOUNT = 1_000         # 0.001 BTC
 BONUS_COOLDOWN = 24 * 3600   # раз в 24 часа
 
+if not TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 if not DATABASE_URL:
     raise RuntimeError("Не задана переменная окружения DATABASE_URL")
 
@@ -85,6 +92,7 @@ for sql in [
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS last_tick BIGINT DEFAULT 0",
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS last_bonus BIGINT DEFAULT 0",
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS name TEXT DEFAULT ''",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS verified BOOLEAN DEFAULT FALSE",
 ]:
     db(sql)
 db("CREATE TABLE IF NOT EXISTS chat_messages ("
@@ -96,18 +104,177 @@ last_click_msg: dict[int, int] = {}
 
 PLAYER_FIELDS = ["units", "power", "bought", "mult_level", "farms", "last_tick", "last_bonus"]
 
+# ---------- Страница проверки (мини-приложение) ----------
+
+VERIFY_PAGE = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  body {
+    margin: 0; min-height: 100vh; box-sizing: border-box; padding: 20px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px;
+    background: var(--tg-theme-bg-color, #111); color: var(--tg-theme-text-color, #fff);
+    font-family: system-ui, sans-serif; text-align: center;
+  }
+  h1 { font-size: 22px; margin: 0; }
+  p { margin: 0; opacity: .7; font-size: 14px; }
+  #hold {
+    position: relative; overflow: hidden; width: 220px; height: 220px; border-radius: 50%;
+    border: none; background: #2ecc71; color: #fff; font-size: 18px; font-weight: 600;
+    touch-action: none; user-select: none; -webkit-user-select: none; cursor: pointer;
+  }
+  #bar {
+    position: absolute; left: 0; bottom: 0; height: 100%; width: 0%;
+    background: rgba(255, 255, 255, .35);
+  }
+  #label { position: relative; }
+  #go {
+    display: none; padding: 14px 32px; border: none; border-radius: 14px;
+    background: #2ecc71; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;
+  }
+  #go:disabled { opacity: .6; }
+  #msg { min-height: 20px; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>Проверка</h1>
+<p>Удерживайте зелёную кнопку 3 секунды</p>
+<button id="hold"><div id="bar"></div><span id="label">Удерживать</span></button>
+<button id="go">Проверить</button>
+<div id="msg"></div>
+<script>
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { tg.ready(); tg.expand(); }
+
+  const HOLD_MS = 3000;
+  const hold = document.getElementById("hold");
+  const bar = document.getElementById("bar");
+  const label = document.getElementById("label");
+  const go = document.getElementById("go");
+  const msg = document.getElementById("msg");
+  let startT = 0, raf = 0, done = false;
+
+  function tick(now) {
+    const p = Math.min(1, (now - startT) / HOLD_MS);
+    bar.style.width = (p * 100) + "%";
+    if (p >= 1) { finish(); return; }
+    raf = requestAnimationFrame(tick);
+  }
+  function startHold(e) {
+    if (done) return;
+    e.preventDefault();
+    startT = performance.now();
+    label.textContent = "Держите...";
+    raf = requestAnimationFrame(tick);
+  }
+  function cancelHold() {
+    if (done) return;
+    cancelAnimationFrame(raf);
+    bar.style.width = "0%";
+    label.textContent = "Удерживать";
+  }
+  function finish() {
+    done = true;
+    cancelAnimationFrame(raf);
+    hold.style.display = "none";
+    go.style.display = "inline-block";
+    msg.textContent = "";
+  }
+
+  hold.addEventListener("pointerdown", startHold);
+  hold.addEventListener("pointerup", cancelHold);
+  hold.addEventListener("pointerleave", cancelHold);
+  hold.addEventListener("pointercancel", cancelHold);
+  hold.addEventListener("contextmenu", e => e.preventDefault());
+
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    msg.textContent = "Проверяем...";
+    try {
+      const r = await fetch("/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ initData: tg ? tg.initData : "" })
+      });
+      const d = await r.json();
+      if (d.ok) {
+        msg.textContent = "Готово! Вернитесь в чат и нажмите /start";
+        if (tg) setTimeout(() => tg.close(), 1200);
+      } else {
+        msg.textContent = d.error || "Не получилось, попробуйте ещё раз";
+        go.disabled = false;
+      }
+    } catch (err) {
+      msg.textContent = "Нет связи с сервером, попробуйте ещё раз";
+      go.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>
+"""
+
+
+def check_init_data(init_data: str):
+    """Проверяет подпись Telegram. Возвращает id пользователя или None."""
+    if not init_data:
+        return None
+    parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        return None
+    check_string = "\n".join(f"{k}={parsed[k]}" for k in sorted(parsed))
+    secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+    calc = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc, received_hash):
+        return None
+    # подпись не старше суток
+    if time.time() - int(parsed.get("auth_date", 0)) > 86400:
+        return None
+    user = json.loads(parsed.get("user", "{}"))
+    return user.get("id")
+
 
 class PingHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+    def _send(self, code, body, ctype="text/html; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write("Bot is running".encode("utf-8"))
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.startswith("/app"):
+            self._send(200, VERIFY_PAGE)
+        else:
+            self._send(200, "Bot is running", "text/plain; charset=utf-8")
 
     def do_HEAD(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
+
+    def do_POST(self):
+        if not self.path.startswith("/verify"):
+            self._send(404, "not found", "text/plain; charset=utf-8")
+            return
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            data = {}
+        uid = check_init_data(data.get("initData", ""))
+        if not uid:
+            self._send(403, json.dumps({"ok": False, "error": "Проверка не прошла"}),
+                       "application/json")
+            return
+        db("INSERT INTO players(user_id, verified) VALUES(%s, TRUE) "
+           "ON CONFLICT (user_id) DO UPDATE SET verified=TRUE", (uid,))
+        self._send(200, json.dumps({"ok": True}), "application/json")
 
     def log_message(self, *args):
         pass
@@ -119,6 +286,11 @@ def run_web_server():
 
 def now() -> int:
     return int(time.time())
+
+
+def is_verified(uid: int) -> bool:
+    row = db("SELECT verified FROM players WHERE user_id=%s", (uid,), fetch="one")
+    return bool(row and row[0])
 
 
 def save(uid: int, name: str, p: dict) -> None:
@@ -203,6 +375,34 @@ keyboard = ReplyKeyboardMarkup(
 
 dp = Dispatcher()
 
+VERIFY_TEXT = (
+    "Чтобы играть, пройдите короткую проверку.\n"
+    "Нажмите зелёную кнопку, удерживайте её 3 секунды и подтвердите."
+)
+
+
+def verify_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="🟢 Пройти проверку",
+        web_app=WebAppInfo(url=APP_URL),
+        style="success",
+    )]])
+
+
+async def gate_msg(message: Message) -> bool:
+    """Возвращает True, если пользователь прошёл проверку. Иначе шлёт кнопку."""
+    if is_verified(message.from_user.id):
+        return True
+    await message.answer(VERIFY_TEXT, reply_markup=verify_markup())
+    return False
+
+
+async def gate_cb(callback: CallbackQuery) -> bool:
+    if is_verified(callback.from_user.id):
+        return True
+    await callback.answer("Сначала пройдите проверку: нажмите /start", show_alert=True)
+    return False
+
 
 def shop_view(p: dict) -> tuple[str, InlineKeyboardMarkup]:
     lvl = p["mult_level"]
@@ -247,6 +447,8 @@ async def wipe(bot, chat_id: int, ids: list[int]) -> None:
 
 @dp.message(CommandStart())
 async def start(message: Message):
+    if not await gate_msg(message):
+        return
     uid = message.from_user.id
     load(uid, message.from_user.first_name or "Игрок")
     sent = await message.answer(
@@ -260,6 +462,8 @@ async def start(message: Message):
 
 @dp.message(F.text == "⛏ Клик")
 async def click(message: Message):
+    if not await gate_msg(message):
+        return
     uid = message.from_user.id
     p = load(uid, message.from_user.first_name or "Игрок")
     gain = p["power"] * MULTS[p["mult_level"]]
@@ -280,6 +484,8 @@ async def click(message: Message):
 
 @dp.message(F.text == "🏦 Банк")
 async def bank(message: Message):
+    if not await gate_msg(message):
+        return
     uid = message.from_user.id
     p = load(uid, message.from_user.first_name or "Игрок")
     text = f"🏦 Твой банк: {fmt(p['units'])} BTC"
@@ -291,6 +497,8 @@ async def bank(message: Message):
 
 @dp.message(F.text == "🛒 Магазин")
 async def shop(message: Message):
+    if not await gate_msg(message):
+        return
     uid = message.from_user.id
     p = load(uid, message.from_user.first_name or "Игрок")
     text, markup = shop_view(p)
@@ -301,6 +509,8 @@ async def shop(message: Message):
 @dp.message(Command("bonus"))
 @dp.message(F.text == "🎁 Бонус")
 async def bonus(message: Message):
+    if not await gate_msg(message):
+        return
     uid = message.from_user.id
     name = message.from_user.first_name or "Игрок"
     p = load(uid, name)
@@ -320,10 +530,13 @@ async def bonus(message: Message):
 @dp.message(Command("top"))
 @dp.message(F.text == "🏆 Топ")
 async def top(message: Message):
+    if not await gate_msg(message):
+        return
     uid = message.from_user.id
     load(uid, message.from_user.first_name or "Игрок")
     rows = db(
-        "SELECT name, units FROM players ORDER BY units DESC LIMIT 10",
+        "SELECT name, units FROM players WHERE verified=TRUE "
+        "ORDER BY units DESC LIMIT 10",
         fetch="all",
     )
     medals = ["🥇", "🥈", "🥉"]
@@ -339,6 +552,8 @@ async def top(message: Message):
 
 @dp.callback_query(F.data == "buy_power")
 async def buy_power(callback: CallbackQuery):
+    if not await gate_cb(callback):
+        return
     uid = callback.from_user.id
     name = callback.from_user.first_name or "Игрок"
     p = load(uid, name)
@@ -360,6 +575,8 @@ async def buy_power(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "buy_mult")
 async def buy_mult(callback: CallbackQuery):
+    if not await gate_cb(callback):
+        return
     uid = callback.from_user.id
     name = callback.from_user.first_name or "Игрок"
     p = load(uid, name)
@@ -384,6 +601,8 @@ async def buy_mult(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "buy_farm")
 async def buy_farm(callback: CallbackQuery):
+    if not await gate_cb(callback):
+        return
     uid = callback.from_user.id
     name = callback.from_user.first_name or "Игрок"
     p = load(uid, name)
@@ -404,6 +623,8 @@ async def buy_farm(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "clear")
 async def clear_chat(callback: CallbackQuery):
+    if not await gate_cb(callback):
+        return
     uid = callback.from_user.id
     chat_id = callback.message.chat.id
     ids = pop_tracked(uid)
