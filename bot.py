@@ -39,6 +39,9 @@ MAX_OFFLINE_SEC = 24 * 3600  # ферма копит максимум 24 час�
 BONUS_AMOUNT = 1_000         # 0.001 BTC
 BONUS_COOLDOWN = 24 * 3600   # раз в 24 часа
 
+REBIRTH_BASE_PRICE = 5_000   # 0.005000 BTC за первое перерождение, дальше x2
+REBIRTH_MAX_MULT = 5
+
 GROUP_TYPES = ("group", "supergroup")
 
 if not TOKEN:
@@ -99,6 +102,7 @@ for sql in [
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS last_bonus BIGINT DEFAULT 0",
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS name TEXT DEFAULT ''",
     "ALTER TABLE players ADD COLUMN IF NOT EXISTS verified BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE players ADD COLUMN IF NOT EXISTS rebirths INT DEFAULT 0",
 ]:
     db(sql)
 db("CREATE TABLE IF NOT EXISTS chat_messages ("
@@ -117,7 +121,8 @@ db("CREATE TABLE IF NOT EXISTS promo_redeemed ("
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
 
-PLAYER_FIELDS = ["units", "power", "bought", "mult_level", "farms", "last_tick", "last_bonus"]
+PLAYER_FIELDS = ["units", "power", "bought", "mult_level", "farms",
+                 "last_tick", "last_bonus", "rebirths"]
 
 # ---------- Страница проверки (мини-приложение) ----------
 
@@ -322,28 +327,39 @@ def set_muted(chat_id: int, uid: int, muted: bool) -> None:
         db("DELETE FROM muted WHERE chat_id=%s AND user_id=%s", (chat_id, uid))
 
 
+def rebirth_mult(k: int) -> int:
+    """Множитель дохода после k перерождений."""
+    return 1 if k == 0 else min(k + 1, REBIRTH_MAX_MULT)
+
+
+def rebirth_cost(k: int) -> int:
+    """Стоимость следующего перерождения, когда уже сделано k."""
+    return REBIRTH_BASE_PRICE * (2 ** k)
+
+
 def save(uid: int, name: str, p: dict) -> None:
     db(
         "INSERT INTO players(user_id, units, power, bought, mult_level, farms, "
-        "last_tick, last_bonus, name) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+        "last_tick, last_bonus, rebirths, name) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
         "ON CONFLICT (user_id) DO UPDATE SET units=EXCLUDED.units, power=EXCLUDED.power, "
         "bought=EXCLUDED.bought, mult_level=EXCLUDED.mult_level, farms=EXCLUDED.farms, "
-        "last_tick=EXCLUDED.last_tick, last_bonus=EXCLUDED.last_bonus, name=EXCLUDED.name",
+        "last_tick=EXCLUDED.last_tick, last_bonus=EXCLUDED.last_bonus, "
+        "rebirths=EXCLUDED.rebirths, name=EXCLUDED.name",
         (uid, p["units"], p["power"], p["bought"], p["mult_level"], p["farms"],
-         p["last_tick"], p["last_bonus"], name),
+         p["last_tick"], p["last_bonus"], p["rebirths"], name),
     )
 
 
 def load(uid: int, name: str) -> dict:
     """Загружает игрока и начисляет доход ферм за время отсутствия."""
     row = db(
-        "SELECT units, power, bought, mult_level, farms, last_tick, last_bonus "
+        "SELECT units, power, bought, mult_level, farms, last_tick, last_bonus, rebirths "
         "FROM players WHERE user_id=%s", (uid,), fetch="one",
     )
     t = now()
     if row is None:
         p = {"units": 0, "power": 1, "bought": 0, "mult_level": 0,
-             "farms": 0, "last_tick": t, "last_bonus": 0}
+             "farms": 0, "last_tick": t, "last_bonus": 0, "rebirths": 0}
     else:
         p = dict(zip(PLAYER_FIELDS, row))
 
@@ -355,7 +371,7 @@ def load(uid: int, name: str) -> dict:
         else:
             minutes = elapsed // 60
             p["last_tick"] += minutes * 60
-        p["units"] += minutes * p["farms"] * FARM_RATE
+        p["units"] += minutes * p["farms"] * FARM_RATE * rebirth_mult(p["rebirths"])
     else:
         # без ферм время не копим, чтобы покупка не начислила старый доход
         p["last_tick"] = t
@@ -509,7 +525,8 @@ def shop_view(p: dict) -> tuple[str, InlineKeyboardMarkup]:
         "🛒 Магазин\n"
         f"Сила клика: {p['power']}\n"
         f"Множитель: x{MULTS[lvl]}\n"
-        f"Фермы: {p['farms']} (+{fmt(p['farms'] * FARM_RATE)} BTC/мин)"
+        f"Фермы: {p['farms']} (+{fmt(p['farms'] * FARM_RATE)} BTC/мин)\n"
+        f"Перерождений: {p['rebirths']} (доход x{rebirth_mult(p['rebirths'])})"
     )
     rows = [[InlineKeyboardButton(
         text=f"+ 1 сила клика - {fmt(upgrade_price(p['bought']))} BTC",
@@ -523,6 +540,11 @@ def shop_view(p: dict) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([InlineKeyboardButton(
         text=f"🏭 Ферма - {fmt(farm_price(p['farms']))} BTC",
         callback_data="buy_farm",
+    )])
+    rows.append([InlineKeyboardButton(
+        text=f"🔄 Перерождение - {fmt(rebirth_cost(p['rebirths']))} BTC",
+        callback_data="rebirth_ask",
+        style="primary",
     )])
     rows.append([InlineKeyboardButton(
         text="Очистить всё", callback_data="clear", style="danger"
@@ -571,7 +593,7 @@ async def click(message: Message):
         return
     uid = message.from_user.id
     p = load(uid, message.from_user.first_name or "Игрок")
-    gain = p["power"] * MULTS[p["mult_level"]]
+    gain = p["power"] * MULTS[p["mult_level"]] * rebirth_mult(p["rebirths"])
     p["units"] += gain
     save(uid, message.from_user.first_name or "Игрок", p)
 
@@ -833,6 +855,73 @@ async def buy_farm(callback: CallbackQuery):
     text, markup = shop_view(p)
     await callback.message.edit_text(text, reply_markup=markup)
     await callback.answer(f"Ферма куплена! Всего ферм: {p['farms']}")
+
+
+# ---------- Перерождение ----------
+
+@dp.callback_query(F.data == "rebirth_ask")
+async def rebirth_ask(callback: CallbackQuery):
+    if not await gate_cb(callback):
+        return
+    uid = callback.from_user.id
+    p = load(uid, callback.from_user.first_name or "Игрок")
+    cost = rebirth_cost(p["rebirths"])
+    next_mult = rebirth_mult(p["rebirths"] + 1)
+    text = (
+        "Вы точно хотите сделать перерождение?\n"
+        "Оно аннулирует ваш баланс и все покупки, "
+        f"но множитель дохода станет x{next_mult}.\n"
+        f"Стоимость: {fmt(cost)} BTC"
+    )
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"🔄 Перерождение - {fmt(cost)} BTC",
+            callback_data="rebirth_do",
+            style="primary",
+        )],
+        [InlineKeyboardButton(text="Отмена", callback_data="rebirth_cancel")],
+    ])
+    sent = await callback.message.answer(text, reply_markup=markup)
+    track(uid, sent.message_id)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "rebirth_do")
+async def rebirth_do(callback: CallbackQuery):
+    if not await gate_cb(callback):
+        return
+    uid = callback.from_user.id
+    name = callback.from_user.first_name or "Игрок"
+    p = load(uid, name)
+    cost = rebirth_cost(p["rebirths"])
+
+    if p["units"] < cost:
+        await callback.answer("Недостаточно BTC для перерождения", show_alert=True)
+        return
+
+    p["units"] = 0
+    p["power"] = 1
+    p["bought"] = 0
+    p["mult_level"] = 0
+    p["farms"] = 0
+    p["rebirths"] += 1
+    p["last_tick"] = now()
+    save(uid, name, p)
+
+    await callback.answer()
+    await callback.message.edit_text(
+        f"🔄 Перерождение №{p['rebirths']} готово!\n"
+        f"Доход теперь x{rebirth_mult(p['rebirths'])}. Баланс и покупки сброшены.",
+    )
+
+
+@dp.callback_query(F.data == "rebirth_cancel")
+async def rebirth_cancel(callback: CallbackQuery):
+    await callback.answer("Отменено")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
 
 
 @dp.callback_query(F.data == "clear")
