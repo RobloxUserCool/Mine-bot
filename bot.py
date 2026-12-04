@@ -39,7 +39,7 @@ MAX_OFFLINE_SEC = 24 * 3600  # ферма копит максимум 24 час�
 BONUS_AMOUNT = 1_000         # 0.001 BTC
 BONUS_COOLDOWN = 24 * 3600   # раз в 24 часа
 
-REBIRTH_BASE_PRICE = 5_000   # 0.005000 BTC за первое перерождение, дальше x2
+REBIRTH_BASE_PRICE = 50_000   # 0.050000 BTC за первое перерождение, дальше x2
 REBIRTH_MAX_MULT = 5
 
 GROUP_TYPES = ("group", "supergroup")
