@@ -39,7 +39,7 @@ MAX_OFFLINE_SEC = 24 * 3600  # ферма копит максимум 24 час�
 BONUS_AMOUNT = 1_000         # 0.001 BTC
 BONUS_COOLDOWN = 24 * 3600   # раз в 24 часа
 
-REBIRTH_BASE_PRICE = 50_000   # 0.050000 BTC за первое перерождение, дальше x2
+REBIRTH_BASE_PRICE = 50_000  # 0.050000 BTC за первое перерождение, дальше x2
 REBIRTH_MAX_MULT = 5
 
 GROUP_TYPES = ("group", "supergroup")
@@ -421,6 +421,13 @@ def main_keyboard(uid: int) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
+def reset_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="🔁 Начать заново",
+        callback_data="reset_game",
+    )]])
+
+
 dp = Dispatcher()
 
 VERIFY_TEXT = (
@@ -618,7 +625,7 @@ async def bank(message: Message):
     text = f"🏦 Твой банк: {fmt(p['units'])} BTC"
     if p["farms"]:
         text += f"\n🏭 Ферм: {p['farms']} (+{fmt(p['farms'] * FARM_RATE)} BTC/мин)"
-    sent = await message.answer(text)
+    sent = await message.answer(text, reply_markup=reset_markup())
     track(uid, message.message_id, sent.message_id)
 
 
@@ -922,6 +929,64 @@ async def rebirth_cancel(callback: CallbackQuery):
         await callback.message.delete()
     except Exception:
         pass
+
+
+# ---------- Начать заново (с подтверждением вводом ОК) ----------
+
+class ResetConfirm(StatesGroup):
+    waiting = State()
+
+
+@dp.callback_query(F.data == "reset_game")
+async def reset_ask(callback: CallbackQuery, state: FSMContext):
+    if not await gate_cb(callback):
+        return
+    uid = callback.from_user.id
+    await state.set_state(ResetConfirm.waiting)
+    sent = await callback.message.answer(
+        "⚠️ Это сбросит всё: баланс, покупки, фермы, перерождения и промокоды, "
+        "а чат будет очищен.\n\n"
+        "Чтобы подтвердить, напиши и отправь сообщение: ОК\n"
+        "Любое другое сообщение отменит сброс."
+    )
+    track(uid, sent.message_id)
+    await callback.answer()
+
+
+async def do_reset(bot, chat_id: int, uid: int, extra_ids: list[int]) -> None:
+    # Баланс, покупки, фермы, перерождения и бонус сбрасываются.
+    # Проверка аккаунта (verified) сохраняется, заново проходить её не нужно.
+    db("UPDATE players SET units=0, power=1, bought=0, mult_level=0, farms=0, "
+       "rebirths=0, last_bonus=0, last_tick=%s WHERE user_id=%s", (now(), uid))
+    db("DELETE FROM promo_redeemed WHERE user_id=%s", (uid,))
+    last_click_msg.pop(uid, None)
+
+    ids = pop_tracked(uid) + extra_ids
+    await wipe(bot, chat_id, ids)
+
+    sent = await bot.send_message(
+        chat_id,
+        "🔁 Игра начата заново. Баланс 0, покупки, фермы и перерождения сброшены.",
+        reply_markup=main_keyboard(uid),
+    )
+    track(uid, sent.message_id)
+
+
+@dp.message(StateFilter(ResetConfirm.waiting), F.chat.type == "private", F.text)
+async def reset_confirm(message: Message, state: FSMContext):
+    uid = message.from_user.id
+    chat_id = message.chat.id
+    await state.clear()
+
+    if message.text.strip().upper() not in ("ОК", "OK"):
+        sent = await message.answer(
+            "Сброс отменён.", reply_markup=main_keyboard(uid)
+        )
+        track(uid, message.message_id, sent.message_id)
+        return
+
+    # Сообщение с «ОК» тоже удаляется вместе с чатом
+    await do_reset(message.bot, chat_id, uid, [message.message_id])
 
 
 @dp.callback_query(F.data == "clear")
