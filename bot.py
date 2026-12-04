@@ -6,11 +6,14 @@ import hashlib
 import asyncio
 import logging
 import threading
+from decimal import Decimal, InvalidOperation
 from urllib.parse import parse_qsl
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import psycopg
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo,
@@ -23,6 +26,7 @@ TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 PORT = int(os.getenv("PORT", "10000"))
 APP_URL = os.getenv("APP_URL", "https://mine-bot-pl86.onrender.com/app")
+OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
 
 BASE_PRICE = 100  # 100 единиц = 0.000100 BTC
 MULTS = [1, 2, 3, 4]
@@ -103,6 +107,12 @@ db("CREATE TABLE IF NOT EXISTS chat_messages ("
 db("CREATE TABLE IF NOT EXISTS muted ("
    "chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, "
    "PRIMARY KEY (chat_id, user_id))")
+db("CREATE TABLE IF NOT EXISTS promo_codes ("
+   "code TEXT PRIMARY KEY, amount BIGINT NOT NULL, "
+   "created_by BIGINT, created_at BIGINT)")
+db("CREATE TABLE IF NOT EXISTS promo_redeemed ("
+   "code TEXT NOT NULL, user_id BIGINT NOT NULL, "
+   "PRIMARY KEY (code, user_id))")
 
 # id последнего сообщения «+ BTC прибавлен» у каждого пользователя
 last_click_msg: dict[int, int] = {}
@@ -383,14 +393,17 @@ def fmt(units: int) -> str:
     return f"{units // 1_000_000}.{units % 1_000_000:06d}"
 
 
-keyboard = ReplyKeyboardMarkup(
-    keyboard=[
+def main_keyboard(uid: int) -> ReplyKeyboardMarkup:
+    rows = [
         [KeyboardButton(text="⛏ Клик"), KeyboardButton(text="🏦 Банк"),
          KeyboardButton(text="🛒 Магазин")],
         [KeyboardButton(text="🎁 Бонус"), KeyboardButton(text="🏆 Топ")],
-    ],
-    resize_keyboard=True,
-)
+        [KeyboardButton(text="🎟 Промокод")],
+    ]
+    if uid == OWNER_ID:
+        rows.append([KeyboardButton(text="➕ Создать промокод")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
 
 dp = Dispatcher()
 
@@ -504,7 +517,7 @@ def shop_view(p: dict) -> tuple[str, InlineKeyboardMarkup]:
     )]]
     if lvl < len(MULT_PRICES):
         rows.append([InlineKeyboardButton(
-            text=f"Х{MULTS[lvl + 1]} | BTC - {fmt(MULT_PRICES[lvl])}",
+            text=f"x{MULTS[lvl + 1]} | BTC - {fmt(MULT_PRICES[lvl])}",
             callback_data="buy_mult",
         )])
     rows.append([InlineKeyboardButton(
@@ -541,9 +554,15 @@ async def start(message: Message):
         "Добро пожаловать в майнер! Жми «⛏ Клик», чтобы добывать BTC.\n"
         "«🏦 Банк» покажет баланс, «🛒 Магазин» — улучшения,\n"
         "«🎁 Бонус» — раз в сутки, «🏆 Топ» — лучшие игроки.",
-        reply_markup=keyboard,
+        reply_markup=main_keyboard(uid),
     )
     track(uid, message.message_id, sent.message_id)
+
+
+@dp.message(Command("cancel"), F.chat.type == "private")
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Отменено", reply_markup=main_keyboard(message.from_user.id))
 
 
 @dp.message(F.text == "⛏ Клик", F.chat.type == "private")
@@ -636,6 +655,115 @@ async def top(message: Message):
     track(uid, message.message_id, sent.message_id)
 
 
+# ---------- Промокоды ----------
+
+class PromoCreate(StatesGroup):
+    code = State()
+    amount = State()
+
+
+class PromoRedeem(StatesGroup):
+    code = State()
+
+
+@dp.message(F.text == "➕ Создать промокод", F.chat.type == "private")
+async def promo_create_start(message: Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        return
+    await state.set_state(PromoCreate.code)
+    await message.answer(
+        "Придумай промокод: от 3 до 32 символов, без пробелов.\n/cancel — отмена"
+    )
+
+
+@dp.message(StateFilter(PromoCreate.code), F.chat.type == "private", F.text)
+async def promo_create_code(message: Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        await state.clear()
+        return
+    code = message.text.strip().upper()
+    if not (3 <= len(code) <= 32) or any(c.isspace() for c in code):
+        await message.answer("Некорректный промокод, попробуй ещё раз")
+        return
+    exists = db("SELECT 1 FROM promo_codes WHERE code=%s", (code,), fetch="one")
+    if exists:
+        await message.answer("Такой промокод уже есть, придумай другой")
+        return
+    await state.update_data(code=code)
+    await state.set_state(PromoCreate.amount)
+    await message.answer(
+        f"Промокод «{code}». Теперь сумма в BTC, например 0.001 или 0.000100"
+    )
+
+
+@dp.message(StateFilter(PromoCreate.amount), F.chat.type == "private", F.text)
+async def promo_create_amount(message: Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        await state.clear()
+        return
+    try:
+        btc = Decimal(message.text.strip().replace(",", "."))
+    except InvalidOperation:
+        await message.answer("Введи число, например 0.001")
+        return
+    units = int(btc * 1_000_000)
+    if units <= 0 or units > 10**12:
+        await message.answer("Сумма должна быть больше нуля и разумной")
+        return
+    data = await state.get_data()
+    code = data["code"]
+    db("INSERT INTO promo_codes(code, amount, created_by, created_at) "
+       "VALUES(%s,%s,%s,%s)", (code, units, message.from_user.id, now()))
+    await state.clear()
+    await message.answer(
+        f"✅ Промокод «{code}» создан: +{fmt(units)} BTC",
+        reply_markup=main_keyboard(message.from_user.id),
+    )
+
+
+@dp.message(F.text == "🎟 Промокод", F.chat.type == "private")
+async def promo_redeem_start(message: Message, state: FSMContext):
+    if not await gate_msg(message):
+        return
+    await state.set_state(PromoRedeem.code)
+    await message.answer("Введи промокод. /cancel — отмена")
+
+
+@dp.message(StateFilter(PromoRedeem.code), F.chat.type == "private", F.text)
+async def promo_redeem_code(message: Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    name = message.from_user.first_name or "Игрок"
+    code = message.text.strip().upper()
+
+    row = db("SELECT amount FROM promo_codes WHERE code=%s", (code,), fetch="one")
+    if row is None:
+        await message.answer("Такого промокода нет", reply_markup=main_keyboard(uid))
+        return
+
+    # Атомарно отмечаем использование: если уже был, ничего не вставится
+    claimed = db(
+        "INSERT INTO promo_redeemed(code, user_id) VALUES(%s,%s) "
+        "ON CONFLICT DO NOTHING RETURNING 1",
+        (code, uid), fetch="one",
+    )
+    if claimed is None:
+        await message.answer("Ты уже использовал этот промокод",
+                             reply_markup=main_keyboard(uid))
+        return
+
+    amount = row[0]
+    p = load(uid, name)
+    p["units"] += amount
+    save(uid, name, p)
+    await message.answer(
+        f"🎟 Промокод активирован! +{fmt(amount)} BTC",
+        reply_markup=main_keyboard(uid),
+    )
+
+
+# ---------- Магазин и кнопки ----------
+
 @dp.callback_query(F.data == "buy_power")
 async def buy_power(callback: CallbackQuery):
     if not await gate_cb(callback):
@@ -723,7 +851,7 @@ async def clear_chat(callback: CallbackQuery):
     sent = await callback.bot.send_message(
         chat_id,
         "Чат очищен. Баланс на месте.",
-        reply_markup=keyboard,
+        reply_markup=main_keyboard(uid),
     )
     track(uid, sent.message_id)
 
